@@ -55,6 +55,12 @@ const TIFF = 'image/tiff'
 const BMP = 'image/bmp'
 const PDF = 'application/pdf'
 const CACHE_VERSION = 4
+/**
+ * Shown when the image URL hostname resolves to (or is) a non-public IP and
+ * `images.dangerouslyAllowLocalIP` is false. Distinct from `remotePatterns` mismatch.
+ */
+export const PRIVATE_IP_IMAGE_URL_ERROR_MESSAGE =
+  '"url" hostname resolved to a private IP address. If this is intentional (e.g. a private network or split-horizon DNS), set images.dangerouslyAllowLocalIP to true in next.config.js'
 const ANIMATABLE_TYPES = [WEBP, PNG, GIF]
 const BYPASS_TYPES = [SVG, ICO, ICNS, BMP, JXL, HEIC]
 const BLUR_IMG_SIZE = 8 // should match `next-image-loader`
@@ -884,7 +890,7 @@ export async function fetchExternalImage(
         'resolved to private ip',
         JSON.stringify(privateIps)
       )
-      throw new ImageError(400, '"url" parameter is not allowed')
+      throw new ImageError(400, PRIVATE_IP_IMAGE_URL_ERROR_MESSAGE)
     }
   }
   const res = await fetch(href, {

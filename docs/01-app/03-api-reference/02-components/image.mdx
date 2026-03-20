@@ -917,6 +917,8 @@ module.exports = {
 }
 ```
 
+When this restriction blocks a request, the image optimizer responds with **400** and an error that mentions **private IP** and `dangerouslyAllowLocalIP` (not the generic `"url" parameter is not allowed` used for `remotePatterns` mismatches). That often appears when a public hostname resolves to private addresses on your network (for example object storage behind split-horizon DNS).
+
 #### `dangerouslyAllowSVG`
 
 `dangerouslyAllowSVG` allows you to serve SVG images.

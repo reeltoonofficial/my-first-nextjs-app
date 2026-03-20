@@ -833,6 +833,8 @@ const nextConfig = {
 module.exports = nextConfig
 ```
 
+If `/_next/image` returns a 400 with a message about the hostname resolving to a **private IP** (instead of the generic `"url" parameter is not allowed`), your DNS may be returning RFC 1918 addresses for a public hostname—for example `storage.googleapis.com` inside Docker or on a cloud VPC. That is expected with split-horizon DNS; use `images.dangerouslyAllowLocalIP` only when you understand the SSRF risk.
+
 ### Maximum Redirects (Breaking change)
 
 The default for `images.maximumRedirects` has changed from unlimited to 3 redirects maximum.
