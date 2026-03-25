@@ -888,7 +888,8 @@ export async function fetchExternalImage(
         'upstream image',
         href,
         'resolved to private ip',
-        JSON.stringify(privateIps)
+        JSON.stringify(privateIps),
+        'If this is expected and you understand SSRF risk, use images.dangerouslyAllowLocalIP = true to continue.',
       )
       throw new ImageError(400, PRIVATE_IP_IMAGE_URL_ERROR_MESSAGE)
     }
