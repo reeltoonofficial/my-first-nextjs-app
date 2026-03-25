@@ -887,11 +887,11 @@ export async function fetchExternalImage(
       Log.error(
         'upstream image',
         href,
-        'resolved to private ip',
+        'hostname resolved to private IP',
         JSON.stringify(privateIps),
-        'If this is expected and you understand SSRF risk, use images.dangerouslyAllowLocalIP = true to continue.',
+        'If this is expected and you understand SSRF risk, use images.dangerouslyAllowLocalIP = true to continue.'
       )
-      throw new ImageError(400, PRIVATE_IP_IMAGE_URL_ERROR_MESSAGE)
+      throw new ImageError(400, '"url" parameter is not allowed')
     }
   }
   const res = await fetch(href, {

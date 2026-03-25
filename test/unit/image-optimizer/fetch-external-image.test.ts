@@ -2,12 +2,11 @@
 import {
   fetchExternalImage,
   ImageError,
-  PRIVATE_IP_IMAGE_URL_ERROR_MESSAGE,
 } from 'next/dist/server/image-optimizer'
 
 describe('fetchExternalImage', () => {
   describe('private IP / SSRF guard', () => {
-    it('should reject a literal private IP hostname with a distinct error message', async () => {
+    it('should reject a literal private IP hostname with a generic error message', async () => {
       const fetchMock = jest.fn()
       global.fetch = fetchMock
 
@@ -20,9 +19,6 @@ describe('fetchExternalImage', () => {
       expect(error).toBeInstanceOf(ImageError)
       expect((error as ImageError).statusCode).toBe(400)
       expect((error as ImageError).message).toBe(
-        PRIVATE_IP_IMAGE_URL_ERROR_MESSAGE
-      )
-      expect((error as ImageError).message).not.toBe(
         '"url" parameter is not allowed'
       )
       expect(fetchMock).not.toHaveBeenCalled()
