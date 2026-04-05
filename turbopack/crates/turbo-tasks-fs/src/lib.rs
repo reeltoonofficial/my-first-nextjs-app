@@ -15,6 +15,7 @@
 
 pub mod attach;
 pub mod embed;
+pub mod error;
 pub mod glob;
 mod globset;
 pub mod invalidation;
@@ -34,7 +35,6 @@ use std::{
     borrow::Cow,
     cmp::{Ordering, min},
     env,
-    error::Error as StdError,
     fmt::{self, Debug, Formatter},
     fs::FileType,
     future::Future,
@@ -76,6 +76,7 @@ use turbo_unix_path::{
 
 use crate::{
     attach::AttachedFileSystem,
+    error::{FsError, FsErrorOperation, FsErrorSource, LinkCreationMethod},
     glob::Glob,
     invalidation::Write,
     invalidator_map::{InvalidatorMap, WriteContent},
@@ -85,7 +86,6 @@ use crate::{
     read_glob::{read_glob, track_glob},
     retry::{can_retry, retry_blocking, retry_blocking_custom},
     rope::{Rope, RopeReader},
-    util::extract_disk_access,
     watcher::DiskWatcher,
 };
 pub use crate::{read_glob::ReadGlobResult, virtual_fs::VirtualFileSystem};
@@ -114,59 +114,53 @@ pub use crate::{read_glob::ReadGlobResult, virtual_fs::VirtualFileSystem};
 /// 255 characters, because it is the shortest of the three options.
 ///
 /// [PATH_MAX]: https://eklitzke.org/path-max-is-tricky
-pub fn validate_path_length(path: &Path) -> Result<Cow<'_, Path>> {
-    /// Here we check if the path is too long for windows, and if so, attempt to canonicalize it
-    /// to a UNC path.
-    fn validate_path_length_inner(path: &Path) -> Result<Cow<'_, Path>> {
-        if cfg!(windows) {
-            const MAX_PATH_LENGTH_WINDOWS: usize = 260;
-            const UNC_PREFIX: &str = "\\\\?\\";
+fn validate_path_length(path: &Path) -> Result<Cow<'_, Path>, FsErrorSource> {
+    // Here we check if the path is too long for windows, and if so, attempt to canonicalize it
+    // to a UNC path.
+    if cfg!(windows) {
+        const MAX_PATH_LENGTH_WINDOWS: usize = 260;
+        const UNC_PREFIX: &str = "\\\\?\\";
 
-            if path.starts_with(UNC_PREFIX) {
-                return Ok(path.into());
-            }
-
-            if path.as_os_str().len() > MAX_PATH_LENGTH_WINDOWS {
-                let new_path = std::fs::canonicalize(path).map_err(|err| {
-                    anyhow!(err).context("file is too long, and could not be normalized")
-                })?;
-                return Ok(new_path.into());
-            }
-
-            Ok(path.into())
-        } else {
-            /// here we are only going to check if the total length exceeds, or the last segment
-            /// exceeds. This heuristic is primarily to avoid long file names, and it makes the
-            /// operation much cheaper.
-            const MAX_FILE_NAME_LENGTH_UNIX: usize = 255;
-            // macOS reports a limit of 1024, but I (@arlyon) have had issues with paths above 1016
-            // so we subtract a bit to be safe. on most linux distros this is likely a lot larger
-            // than 1024, but macOS is *special*
-            const MAX_PATH_LENGTH: usize = 1024 - 8;
-
-            // check the last segment (file name)
-            if path
-                .file_name()
-                .map(|n| n.as_encoded_bytes().len())
-                .unwrap_or(0)
-                > MAX_FILE_NAME_LENGTH_UNIX
-            {
-                anyhow::bail!(
-                    "file name is too long (exceeds {} bytes)",
-                    MAX_FILE_NAME_LENGTH_UNIX,
-                );
-            }
-
-            if path.as_os_str().len() > MAX_PATH_LENGTH {
-                anyhow::bail!("path is too long (exceeds {MAX_PATH_LENGTH} bytes)");
-            }
-
-            Ok(path.into())
+        if path.starts_with(UNC_PREFIX) {
+            return Ok(path.into());
         }
-    }
 
-    validate_path_length_inner(path)
-        .with_context(|| format!("path length for file {path:?} exceeds max length of filesystem"))
+        if path.as_os_str().len() > MAX_PATH_LENGTH_WINDOWS {
+            let new_path = std::fs::canonicalize(path).map_err(FsErrorSource::Io)?;
+            return Ok(new_path.into());
+        }
+
+        Ok(path.into())
+    } else {
+        // Here we are only going to check if the total length exceeds, or the last segment exceeds.
+        // This heuristic is primarily to avoid long file names, and it makes the operation much
+        // cheaper.
+        const MAX_FILE_NAME_LENGTH_UNIX: usize = 255;
+        // macOS reports a limit of 1024, but I (@arlyon) have had issues with paths above 1016
+        // so we subtract a bit to be safe. on most linux distros this is likely a lot larger
+        // than 1024, but macOS is *special*
+        const MAX_PATH_LENGTH: usize = 1024 - 8;
+
+        // check the last segment (file name)
+        if path
+            .file_name()
+            .map(|n| n.as_encoded_bytes().len())
+            .unwrap_or(0)
+            > MAX_FILE_NAME_LENGTH_UNIX
+        {
+            return Err(FsErrorSource::PathSegmentTooLong {
+                max_length: MAX_FILE_NAME_LENGTH_UNIX,
+            });
+        }
+
+        if path.as_os_str().len() > MAX_PATH_LENGTH {
+            return Err(FsErrorSource::PathTooLong {
+                max_length: MAX_PATH_LENGTH,
+            });
+        }
+
+        Ok(path.into())
+    }
 }
 
 trait ConcurrencyLimitedExt {
@@ -534,7 +528,7 @@ impl DiskFileSystemInner {
         Ok(())
     }
 
-    async fn create_directory(self: &Arc<Self>, directory: &Path) -> Result<()> {
+    async fn create_directory(self: &Arc<Self>, directory: &Path) -> io::Result<()> {
         let already_created = ApplyEffectsContext::with_or_insert_with(
             DiskFileSystemApplyContext::default,
             |fs_context| fs_context.created_directories.contains(directory),
@@ -977,16 +971,23 @@ impl FileSystem for DiskFileSystem {
         #[derive(TraceRawVcs, NonLocalValue)]
         struct WriteEffect {
             full_path: PathBuf,
+            fs_path: FileSystemPath,
             inner: Arc<DiskFileSystemInner>,
             invalidator: Option<Invalidator>,
             content: ReadRef<FileContent>,
         }
 
         impl Effect for WriteEffect {
-            type Error = AnyhowWrapper;
+            type Error = FsError;
 
             async fn apply(&self) -> Result<(), Self::Error> {
-                let full_path = validate_path_length(&self.full_path)?;
+                let make_err = |source: FsErrorSource| FsError {
+                    operation: FsErrorOperation::Write,
+                    path: self.fs_path.clone(),
+                    source,
+                };
+
+                let full_path = validate_path_length(&self.full_path).map_err(&make_err)?;
 
                 let _lock = self.inner.lock_path(&full_path).await;
 
@@ -1000,7 +1001,8 @@ impl FileSystem for DiskFileSystem {
                             WriteContent::File(self.content.clone()),
                         )
                     })
-                    .transpose()?
+                    .transpose()
+                    .map_err(|err| make_err(FsErrorSource::Anyhow(err)))?
                     .unwrap_or_default();
 
                 // We perform an untracked comparison here, so that this write is not dependent
@@ -1013,7 +1015,8 @@ impl FileSystem for DiskFileSystem {
                     .streaming_compare(&full_path)
                     .instrument(tracing::info_span!("read file before write", name = ?full_path))
                     .concurrency_limited(&self.inner.read_semaphore)
-                    .await?;
+                    .await
+                    .map_err(|err| make_err(FsErrorSource::Io(err)))?;
                 if compare == FileComparison::Equal {
                     if !old_invalidators.is_empty() {
                         for (invalidator, write_content) in old_invalidators {
@@ -1031,12 +1034,10 @@ impl FileSystem for DiskFileSystem {
                     FileContent::Content(..) => {
                         let create_directory = compare == FileComparison::Create;
                         if create_directory && let Some(parent) = full_path.parent() {
-                            self.inner.create_directory(parent).await.with_context(|| {
-                                format!(
-                                    "failed to create directory {parent:?} for write to \
-                                     {full_path:?}",
-                                )
-                            })?;
+                            self.inner
+                                .create_directory(parent)
+                                .await
+                                .map_err(|err| make_err(FsErrorSource::Io(err)))?;
                         }
 
                         let content = self.content.clone();
@@ -1075,7 +1076,7 @@ impl FileSystem for DiskFileSystem {
                         .instrument(tracing::info_span!("write file", name = ?full_path))
                         .concurrency_limited(&self.inner.write_semaphore)
                         .await
-                        .with_context(|| format!("failed to write to {full_path:?}"))?;
+                        .map_err(|err| make_err(FsErrorSource::Io(err)))?;
                     }
                     FileContent::NotFound => {
                         retry_blocking(|| std::fs::remove_file(&full_path))
@@ -1089,7 +1090,7 @@ impl FileSystem for DiskFileSystem {
                                     Err(err)
                                 }
                             })
-                            .with_context(|| format!("removing {full_path:?} failed"))?;
+                            .map_err(|err| make_err(FsErrorSource::Io(err)))?;
                     }
                 }
 
@@ -1102,6 +1103,7 @@ impl FileSystem for DiskFileSystem {
 
         emit_effect(WriteEffect {
             full_path,
+            fs_path,
             inner,
             invalidator,
             content,
@@ -1116,7 +1118,6 @@ impl FileSystem for DiskFileSystem {
         // effect and does not need to be re-executed in the next session. All side effects are
         // re-executed in general.
 
-        // Check if path is denied - if so, return an error
         if self.inner.is_path_denied(&fs_path) {
             turbobail!("Cannot write link to denied path: {fs_path}");
         }
@@ -1130,16 +1131,31 @@ impl FileSystem for DiskFileSystem {
         #[derive(TraceRawVcs, NonLocalValue)]
         struct WriteLinkEffect {
             full_path: PathBuf,
+            fs_path: FileSystemPath,
             inner: Arc<DiskFileSystemInner>,
             invalidator: Option<Invalidator>,
             content: ReadRef<LinkContent>,
         }
 
         impl Effect for WriteLinkEffect {
-            type Error = AnyhowWrapper;
+            type Error = FsError;
 
             async fn apply(&self) -> Result<(), Self::Error> {
-                let full_path = validate_path_length(&self.full_path)?;
+                // Helper to construct link errors
+                let make_link_err =
+                    |source: FsErrorSource, creation_method: LinkCreationMethod| -> FsError {
+                        FsError {
+                            operation: FsErrorOperation::Link {
+                                creation_method,
+                                content: self.content.clone(),
+                            },
+                            path: self.fs_path.clone(),
+                            source,
+                        }
+                    };
+
+                let full_path = validate_path_length(&self.full_path)
+                    .map_err(|source| make_link_err(source, LinkCreationMethod::Unknown))?;
 
                 let _lock = self.inner.lock_path(&full_path).await;
 
@@ -1152,7 +1168,10 @@ impl FileSystem for DiskFileSystem {
                             WriteContent::Link(self.content.clone()),
                         )
                     })
-                    .transpose()?
+                    .transpose()
+                    .map_err(|err| {
+                        make_link_err(FsErrorSource::Anyhow(err), LinkCreationMethod::Unknown)
+                    })?
                     .unwrap_or_default();
 
                 enum OsSpecificLinkContent {
@@ -1230,13 +1249,20 @@ impl FileSystem for DiskFileSystem {
                     } => {
                         let full_path = full_path.into_owned();
 
+                        // Determine the creation method for error reporting
+                        #[cfg(not(windows))]
+                        let creation_method = LinkCreationMethod::Symbolic;
+                        #[cfg(windows)]
+                        let creation_method = if is_directory {
+                            LinkCreationMethod::Junction
+                        } else {
+                            LinkCreationMethod::Symbolic
+                        };
+
                         let create_directory = old_content.is_none();
                         if create_directory && let Some(parent) = full_path.parent() {
-                            self.inner.create_directory(parent).await.with_context(|| {
-                                format!(
-                                    "failed to create directory {parent:?} for write link to \
-                                     {full_path:?}",
-                                )
+                            self.inner.create_directory(parent).await.map_err(|err| {
+                                make_link_err(FsErrorSource::Io(err), creation_method)
                             })?;
                         }
 
@@ -1286,28 +1312,6 @@ impl FileSystem for DiskFileSystem {
                         fn can_retry_link(err: &SymlinkCreationError) -> bool {
                             err.source.kind() == ErrorKind::AlreadyExists || can_retry(&err.source)
                         }
-                        let err_context = || {
-                            #[cfg(not(windows))]
-                            let message = format!(
-                                "failed to create symlink at {full_path:?} pointing to {target:?}"
-                            );
-                            #[cfg(windows)]
-                            let message = if is_directory {
-                                format!(
-                                    "failed to create junction point at {full_path:?} pointing to \
-                                     {target:?}"
-                                )
-                            } else {
-                                format!(
-                                    "failed to create symlink at {full_path:?} pointing to \
-                                     {target:?}\n\
-                                    (Note: creating file symlinks on Windows require developer \
-                                     mode or admin permissions: \
-                                     https://learn.microsoft.com/en-us/windows/advanced-settings/developer-mode)",
-                                )
-                            };
-                            message
-                        };
                         retry_blocking_custom(try_create_link, can_retry_link)
                             .instrument(tracing::info_span!(
                                 "write symlink",
@@ -1316,19 +1320,24 @@ impl FileSystem for DiskFileSystem {
                             ))
                             .concurrency_limited(&self.inner.write_semaphore)
                             .await
-                            .with_context(err_context)?;
+                            .map_err(|err| {
+                                make_link_err(FsErrorSource::Io(err.source), creation_method)
+                            })?;
                     }
                     OsSpecificLinkContent::Invalid => {
-                        return Err(AnyhowWrapper(anyhow!(
-                            "invalid symlink target: {full_path:?}"
-                        )));
+                        return Err(make_link_err(
+                            FsErrorSource::InvalidLinkTarget,
+                            LinkCreationMethod::Unknown,
+                        ));
                     }
                     OsSpecificLinkContent::NotFound => {
                         retry_blocking(|| remove_symbolic_link_dir_helper(&full_path))
                             .instrument(tracing::info_span!("remove symlink", name = ?full_path))
                             .concurrency_limited(&self.inner.write_semaphore)
                             .await
-                            .with_context(|| format!("removing {full_path:?} failed"))?;
+                            .map_err(|err| {
+                                make_link_err(FsErrorSource::Io(err), LinkCreationMethod::Unknown)
+                            })?;
                     }
                 }
 
@@ -1338,6 +1347,7 @@ impl FileSystem for DiskFileSystem {
 
         emit_effect(WriteLinkEffect {
             full_path,
+            fs_path,
             inner,
             invalidator,
             content,
@@ -1981,27 +1991,33 @@ enum FileComparison {
 impl FileContent {
     /// Performs a comparison of self's data against a disk file's streamed
     /// read.
-    async fn streaming_compare(&self, path: &Path) -> Result<FileComparison> {
-        let old_file =
-            extract_disk_access(retry_blocking(|| std::fs::File::open(path)).await, path)?;
-        let Some(old_file) = old_file else {
-            return Ok(match self {
-                FileContent::NotFound => FileComparison::Equal,
-                _ => FileComparison::Create,
-            });
+    async fn streaming_compare(&self, path: &Path) -> io::Result<FileComparison> {
+        let old_file = match retry_blocking(|| std::fs::File::open(path)).await {
+            Ok(file) => file,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename) => {
+                return Ok(match self {
+                    FileContent::NotFound => FileComparison::Equal,
+                    _ => FileComparison::Create,
+                });
+            }
+            Err(e) => return Err(e),
         };
+
         // We know old file exists, does the new file?
         let FileContent::Content(new_file) = self else {
             return Ok(FileComparison::NotEqual);
         };
 
-        let old_meta = extract_disk_access(retry_blocking(|| old_file.metadata()).await, path)?;
-        let Some(old_meta) = old_meta else {
-            // If we failed to get meta, then the old file has been deleted between the
-            // handle open. In which case, we just pretend the file never
-            // existed.
-            return Ok(FileComparison::Create);
+        let old_meta = match retry_blocking(|| old_file.metadata()).await {
+            Ok(meta) => meta,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename) => {
+                // If we failed to get meta, then the old file has been deleted between the
+                // handle open. In which case, we just pretend the file never existed.
+                return Ok(FileComparison::Create);
+            }
+            Err(e) => return Err(e),
         };
+
         // If the meta is different, we need to rewrite the file to update it.
         if new_file.meta != old_meta.into() {
             return Ok(FileComparison::NotEqual);
@@ -2855,35 +2871,6 @@ async fn realpath_with_links(path: FileSystemPath) -> Result<Vc<RealPathResult>>
         symlinks: symlinks.into_iter().collect(),
     }
     .cell())
-}
-
-/// Wrapper to convert `anyhow::Error` to `impl std::error::Error` for use in `Effect::apply`.
-// TODO(bgw): use a structured error type instead of anyhow for write/write_link
-#[derive(TraceRawVcs, NonLocalValue)]
-struct AnyhowWrapper(anyhow::Error);
-
-impl std::fmt::Display for AnyhowWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl std::fmt::Debug for AnyhowWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.0, f)
-    }
-}
-
-impl StdError for AnyhowWrapper {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.0.source()
-    }
-}
-
-impl From<anyhow::Error> for AnyhowWrapper {
-    fn from(err: anyhow::Error) -> Self {
-        AnyhowWrapper(err)
-    }
 }
 
 #[cfg(test)]
