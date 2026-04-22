@@ -167,15 +167,13 @@ export interface PlainTraceItem {
   layer?: string
 }
 
-export interface Diagnostics {
-  category: string
-  name: string
-  payload: unknown
+export interface BuildFeatureUsage {
+  featureName: string
+  invocationCount: number
 }
 
 export type TurbopackResult<T = {}> = T & {
   issues: Issue[]
-  diagnostics: Diagnostics[]
 }
 
 export interface Middleware {
@@ -304,6 +302,13 @@ export interface Project {
   writeAllEntrypointsToDisk(
     appDirOnly: boolean
   ): Promise<TurbopackResult<Partial<RawEntrypoints>>>
+
+  /**
+   * Returns the build-feature-usage telemetry summary — `(featureName,
+   * invocationCount)` pairs reported to the Next.js telemetry service. Call once
+   * at the end of a build, after `writeAllEntrypointsToDisk`.
+   */
+  featureUsage(): Promise<BuildFeatureUsage[]>
 
   entrypointsSubscribe(): AsyncIterableIterator<
     TurbopackResult<RawEntrypoints | {}>

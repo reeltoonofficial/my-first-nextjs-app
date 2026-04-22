@@ -1,86 +1,49 @@
-use turbo_rcstr::{RcStr, rcstr};
-use turbo_tasks::{Vc, fxindexmap};
-use turbopack_core::diagnostics::{Diagnostic, DiagnosticPayload};
+use phf::phf_map;
+use turbo_rcstr::RcStr;
 
-/// A structure that keeps track of whether a particular Next.js feature is
-/// enabled for the telemetry.
+/// Summary of Next.js feature usage for a project, reported as telemetry.
 ///
-/// The original implementation code can be found
-/// [here](https://github.com/vercel/next.js/blob/9da305fe320b89ee2f8c3cfb7ecbf48856368913/packages/next/src/build/webpack-config.ts#L2516).
+/// Produced by `next_api::project::Project::project_feature_usage`. Entries cover:
+/// - Boolean build/config flags (`1` if enabled, `0` if disabled), mirroring webpack's
+///   `TelemetryPlugin`.
+/// - Module imports (e.g. `next/image`, `next/font/google`): one count per unique importing module,
+///   computed by walking the whole-app module graph.
+///
+/// The vector is sorted by `feature_name` for determinism.
 #[turbo_tasks::value(shared)]
-pub struct NextFeatureTelemetry {
-    pub event_name: RcStr,
-    pub feature_name: RcStr,
-    pub enabled: bool,
+pub struct ProjectFeatureUsageSummary {
+    pub features: Vec<(RcStr, u32)>,
 }
 
-impl NextFeatureTelemetry {
-    pub fn new(feature_name: RcStr, enabled: bool) -> Self {
-        NextFeatureTelemetry {
-            event_name: rcstr!("EVENT_BUILD_FEATURE_USAGE"),
-            feature_name,
-            enabled,
-        }
-    }
-}
+/// Public feature specifier -> path suffix that identifies the resolved feature module.
+///
+/// Matched via `module.ident().path.path.ends_with(suffix)`. Mirrors the webpack
+/// `FEATURE_MODULE_MAP` in
+/// `packages/next/src/build/webpack/plugins/telemetry-plugin/telemetry-plugin.ts`.
+pub static FEATURE_MODULE_PATH_SUFFIXES: phf::Map<&'static str, &'static str> = phf_map! {
+    "next/image"        => "next/dist/shared/lib/image-external.js",
+    "next/future/image" => "next/dist/client/future/image.js",
+    "next/legacy/image" => "next/dist/client/legacy/image.js",
+    "next/script"       => "next/dist/client/script.js",
+    "next/dynamic"      => "next/dist/shared/lib/dynamic.js",
+};
 
-#[turbo_tasks::value_impl]
-impl Diagnostic for NextFeatureTelemetry {
-    #[turbo_tasks::function]
-    fn category(&self) -> Vc<RcStr> {
-        Vc::cell(rcstr!("NextFeatureTelemetry_category_tbd"))
-    }
-
-    #[turbo_tasks::function]
-    fn name(&self) -> Vc<RcStr> {
-        Vc::cell(self.event_name.clone())
-    }
-
-    #[turbo_tasks::function]
-    fn payload(&self) -> Vc<DiagnosticPayload> {
-        Vc::cell(fxindexmap! {
-            self.feature_name.clone() =>
-            self.enabled.to_string().into(),
-        })
-    }
-}
-
-/// A struct represent telemetry event for the feature usage,
-/// referred as `importing` a certain module. (i.e importing @next/image)
-#[turbo_tasks::value(shared)]
-pub struct ModuleFeatureTelemetry {
-    pub event_name: RcStr,
-    pub feature_name: RcStr,
-    pub invocation_count: usize,
-}
-
-impl ModuleFeatureTelemetry {
-    pub fn new(feature_name: RcStr, invocation_count: usize) -> Self {
-        ModuleFeatureTelemetry {
-            event_name: rcstr!("EVENT_BUILD_FEATURE_USAGE"),
-            feature_name,
-            invocation_count,
-        }
-    }
-}
-
-#[turbo_tasks::value_impl]
-impl Diagnostic for ModuleFeatureTelemetry {
-    #[turbo_tasks::function]
-    fn category(&self) -> Vc<RcStr> {
-        Vc::cell(rcstr!("ModuleFeatureTelemetry_category_tbd"))
-    }
-
-    #[turbo_tasks::function]
-    fn name(&self) -> Vc<RcStr> {
-        Vc::cell(self.event_name.clone())
-    }
-
-    #[turbo_tasks::function]
-    fn payload(&self) -> Vc<DiagnosticPayload> {
-        Vc::cell(fxindexmap! {
-            self.feature_name.clone() =>
-            self.invocation_count.to_string().into(),
-        })
-    }
-}
+/// Public feature specifier -> substring that identifies the synthetic `target.css` virtual
+/// module produced by the Next.js font loader transform.
+///
+/// The SWC transform in `crates/next-custom-transforms/src/transforms/fonts` rewrites
+/// `import { Inter } from 'next/font/google'` into
+/// `import inter from 'next/font/google/target.css?{...}'`, so the original `next/font/google`
+/// specifier never appears in the module graph — we match on the synthesized virtual module
+/// instead.
+///
+/// Note: webpack's equivalent uses regex + overwrite-on-match so the count collapses to roughly
+/// 1-per-file. Our graph-walk sums unique `(parent, node)` pairs across all matching virtual
+/// modules for a given feature, producing a truer "uses of this feature" count; the number may
+/// differ slightly from webpack's for projects with many font calls per file.
+pub static FEATURE_MODULE_IDENT_SUBSTRINGS: phf::Map<&'static str, &'static str> = phf_map! {
+    "next/font/google"  => "/next/font/google/target.css",
+    "next/font/local"   => "/next/font/local/target.css",
+    "@next/font/google" => "/@next/font/google/target.css",
+    "@next/font/local"  => "/@next/font/local/target.css",
+};
