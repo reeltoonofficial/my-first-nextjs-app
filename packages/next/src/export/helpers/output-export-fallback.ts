@@ -5,26 +5,14 @@ import {
   RSC_SEGMENT_SUFFIX,
   RSC_SUFFIX,
 } from '../../lib/constants'
+import { getOutputExportFallbackMetadataPath } from '../../lib/output-export-dynamic-fallback'
 import {
-  getOutputExportFallbackMetadataPath,
-  getOutputExportFallbackPath,
-  getOutputExportFallbackStaticPrefix,
-  getOutputExportFallbackVariantPath,
-} from '../../lib/output-export-dynamic-fallback'
+  planOutputExportFallbackRoutes,
+  type OutputExportDynamicRouteInfo,
+} from '../../lib/output-export-fallback-routes'
 import { normalizePagePath } from '../../shared/lib/page-path/normalize-page-path'
 import { getPagePath } from '../../server/require'
-import { getSortedRoutes } from '../../shared/lib/router/utils'
 import { convertSegmentPathToStaticExportFilename } from '../../shared/lib/segment-cache/segment-value-encoding'
-
-type OutputExportDynamicRouteInfo = {
-  fallbackSourceRoute: string | undefined
-  fallbackRouteParams:
-    | ReadonlyArray<{
-        paramName: string
-        paramType: string
-      }>
-    | undefined
-}
 
 export type OutputExportFallbackArtifactVariant = {
   route: string
@@ -34,6 +22,7 @@ export type OutputExportFallbackArtifactVariant = {
 
 export type OutputExportFallbackArtifactPlan = {
   fallbackRoute: string
+  needsManifest: boolean
   variants: OutputExportFallbackArtifactVariant[]
 }
 
@@ -55,6 +44,30 @@ function createOutputExportError(message: string): OutputExportError {
   const error = new Error(message) as OutputExportError
   error.code = 'NEXT_EXPORT_ERROR'
   return error
+}
+
+function formatOutputPath(outDir: string, filePath: string): string {
+  return `/${relative(outDir, filePath).split(sep).join('/')}`
+}
+
+function assertNoOutputExportPathCollision(
+  outDir: string,
+  filePaths: string[],
+  routePath: string
+): void {
+  const collisionPath = filePaths.find((filePath) => existsSync(filePath))
+  if (!collisionPath) {
+    return
+  }
+
+  throw createOutputExportError(
+    `The route "${routePath}" conflicts with the internal "__fallback" path used by dynamic route fallbacks in static export mode at "${formatOutputPath(
+      outDir,
+      collisionPath
+    )}". ` +
+      `Please rename this route or public file to something else.\n\n` +
+      `Learn more: https://nextjs.org/docs/app/guides/static-exports`
+  )
 }
 
 export async function copyExportedAppArtifacts({
@@ -82,16 +95,38 @@ export async function copyExportedAppArtifacts({
   const jsonDest =
     subFolders && route !== '/index' ? folderJsonDest : flatJsonDest
 
-  if (
-    checkRouteCollision &&
-    [flatHtmlDest, flatJsonDest, folderHtmlDest, folderJsonDest].some((dest) =>
-      existsSync(dest)
-    )
-  ) {
-    throw createOutputExportError(
-      `The route "${routeCollisionPath ?? routePath}" conflicts with the internal "__fallback" path used by dynamic route fallbacks in static export mode. ` +
-        `Please rename this route to something else.\n\n` +
-        `Learn more: https://nextjs.org/docs/app/guides/static-exports`
+  const segmentsDir = `${orig}${RSC_SEGMENTS_DIR_SUFFIX}`
+  const segmentCopies: Array<{
+    src: string
+    dest: string
+  }> = []
+
+  if (existsSync(segmentsDir)) {
+    const segmentsDirDest = join(outDir, segmentsRoutePath)
+    const segmentPaths = await collectSegmentPaths(segmentsDir)
+    for (const segmentFileSrc of segmentPaths) {
+      const segmentPath =
+        '/' + segmentFileSrc.slice(0, -RSC_SEGMENT_SUFFIX.length)
+      const segmentFilename =
+        convertSegmentPathToStaticExportFilename(segmentPath)
+      segmentCopies.push({
+        src: join(segmentsDir, segmentFileSrc),
+        dest: join(segmentsDirDest, segmentFilename),
+      })
+    }
+  }
+
+  if (checkRouteCollision) {
+    assertNoOutputExportPathCollision(
+      outDir,
+      [
+        flatHtmlDest,
+        flatJsonDest,
+        folderHtmlDest,
+        folderJsonDest,
+        ...segmentCopies.map(({ dest }) => dest),
+      ],
+      routeCollisionPath ?? routePath
     )
   }
 
@@ -100,22 +135,12 @@ export async function copyExportedAppArtifacts({
   await fs.copyFile(`${orig}.html`, htmlDest)
   await fs.copyFile(`${orig}${RSC_SUFFIX}`, jsonDest)
 
-  const segmentsDir = `${orig}${RSC_SEGMENTS_DIR_SUFFIX}`
-  if (existsSync(segmentsDir)) {
-    const segmentsDirDest = join(outDir, segmentsRoutePath)
-    const segmentPaths = await collectSegmentPaths(segmentsDir)
-    await Promise.all(
-      segmentPaths.map(async (segmentFileSrc) => {
-        const segmentPath =
-          '/' + segmentFileSrc.slice(0, -RSC_SEGMENT_SUFFIX.length)
-        const segmentFilename =
-          convertSegmentPathToStaticExportFilename(segmentPath)
-        const segmentFileDest = join(segmentsDirDest, segmentFilename)
-        await fs.mkdir(dirname(segmentFileDest), { recursive: true })
-        await fs.copyFile(join(segmentsDir, segmentFileSrc), segmentFileDest)
-      })
-    )
-  }
+  await Promise.all(
+    segmentCopies.map(async ({ src, dest }) => {
+      await fs.mkdir(dirname(dest), { recursive: true })
+      await fs.copyFile(src, dest)
+    })
+  )
 
   return htmlDest
 }
@@ -125,13 +150,11 @@ export function planOutputExportFallbackArtifacts(
   mapAppRouteToPage: Map<string, string>,
   distDir: string
 ): OutputExportFallbackArtifactPlan[] {
-  const fallbackEntriesByRoute = new Map<
+  const dynamicRoutesWithArtifacts: Record<
     string,
-    Array<{
-      dynamicRoute: string
-      orig: string
-    }>
-  >()
+    OutputExportDynamicRouteInfo
+  > = {}
+  const origByRoute = new Map<string, string>()
 
   for (const [dynamicRoute, prerenderInfo] of Object.entries(dynamicRoutes)) {
     if (
@@ -139,11 +162,6 @@ export function planOutputExportFallbackArtifacts(
       !prerenderInfo.fallbackRouteParams ||
       prerenderInfo.fallbackRouteParams.length === 0
     ) {
-      continue
-    }
-
-    const staticPrefix = getOutputExportFallbackStaticPrefix(dynamicRoute)
-    if (staticPrefix === null) {
       continue
     }
 
@@ -168,55 +186,21 @@ export function planOutputExportFallbackArtifacts(
       continue
     }
 
-    const fallbackRoute = getOutputExportFallbackPath(staticPrefix)
-    const entries = fallbackEntriesByRoute.get(fallbackRoute)
-    const entry = { dynamicRoute, orig }
-    if (entries) {
-      entries.push(entry)
-    } else {
-      fallbackEntriesByRoute.set(fallbackRoute, [entry])
-    }
+    dynamicRoutesWithArtifacts[dynamicRoute] = prerenderInfo
+    origByRoute.set(dynamicRoute, orig)
   }
 
-  return Array.from(fallbackEntriesByRoute.entries())
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([fallbackRoute, entries]) => {
-      if (entries.length === 1) {
-        return {
-          fallbackRoute,
-          variants: [
-            {
-              route: entries[0].dynamicRoute,
-              fallbackPath: fallbackRoute,
-              orig: entries[0].orig,
-            },
-          ],
-        }
-      }
-
-      const sortedDynamicRoutes = getSortedRoutes(
-        entries.map((entry) => entry.dynamicRoute)
-      )
-      const entriesByDynamicRoute = new Map(
-        entries.map((entry) => [entry.dynamicRoute, entry])
-      )
-      const variants = sortedDynamicRoutes.map((dynamicRoute, index) => {
-        const entry = entriesByDynamicRoute.get(dynamicRoute)!
-        return {
-          route: entry.dynamicRoute,
-          fallbackPath: getOutputExportFallbackVariantPath(
-            fallbackRoute,
-            index
-          ),
-          orig: entry.orig,
-        }
-      })
-
-      return {
-        fallbackRoute,
-        variants,
-      }
+  return planOutputExportFallbackRoutes(dynamicRoutesWithArtifacts).map(
+    ({ fallbackRoute, needsManifest, entries }) => ({
+      fallbackRoute,
+      needsManifest,
+      variants: entries.map(({ route, fallbackPath }) => ({
+        route,
+        fallbackPath,
+        orig: origByRoute.get(route)!,
+      })),
     })
+  )
 }
 
 export async function emitOutputExportFallbackArtifacts(
@@ -225,12 +209,13 @@ export async function emitOutputExportFallbackArtifacts(
   subFolders: boolean
 ): Promise<string[]> {
   const fallbackHtmlPathsByPlan = await Promise.all(
-    plans.map(async ({ fallbackRoute, variants }) => {
-      if (variants.length > 1) {
+    plans.map(async ({ fallbackRoute, needsManifest, variants }) => {
+      if (needsManifest) {
         const manifestPath = join(
           outDir,
           getOutputExportFallbackMetadataPath(fallbackRoute)
         )
+        assertNoOutputExportPathCollision(outDir, [manifestPath], fallbackRoute)
         await fs.mkdir(dirname(manifestPath), { recursive: true })
         await fs.writeFile(
           manifestPath,

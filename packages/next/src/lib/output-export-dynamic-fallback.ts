@@ -1,4 +1,5 @@
 import { parseNormalizedAppRoute } from '../shared/lib/router/routes/app'
+import { getParamProperties } from '../shared/lib/router/utils/get-segment-param'
 
 type OutputExportDynamicFallbackConfig = {
   output?: string
@@ -52,6 +53,27 @@ export function getOutputExportFallbackStaticPrefix(
     .slice(0, firstDynamicIndex)
     .map((segment) => segment.name)
     .join('/')
+}
+
+export function needsOutputExportFallbackManifest(routePath: string): boolean {
+  const route = parseNormalizedAppRoute(routePath)
+  const firstDynamicIndex = route.segments.findIndex(
+    (segment) => segment.type === 'dynamic'
+  )
+
+  if (firstDynamicIndex === -1) {
+    return false
+  }
+
+  if (route.segments.length - firstDynamicIndex <= 1) {
+    return false
+  }
+
+  const firstDynamicSegment = route.segments[firstDynamicIndex]
+  return (
+    firstDynamicSegment.type === 'dynamic' &&
+    !getParamProperties(firstDynamicSegment.param.paramType).repeat
+  )
 }
 
 export function getOutputExportFallbackConflicts(
