@@ -10,6 +10,7 @@ import {
   PAGE_SEGMENT_KEY,
   DEFAULT_SEGMENT_KEY,
   NOT_FOUND_SEGMENT_KEY,
+  renderedSearchToSearchParamsObject,
 } from '../../../shared/lib/segment'
 import { matchSegment } from '../match-segments'
 import { createHrefFromUrl } from './create-href-from-url'
@@ -739,9 +740,10 @@ function createSegmentFromRouteTree(newRouteTree: RouteTree): Segment {
       return PAGE_SEGMENT_KEY
     }
     // This is based on equivalent logic in addSearchParamsIfPageSegment, used
-    // on the server.
+    // on the server. See #92787 for why we cannot use
+    // `Object.fromEntries(new URLSearchParams(...))` here.
     const stringifiedQuery = JSON.stringify(
-      Object.fromEntries(new URLSearchParams(renderedSearch))
+      renderedSearchToSearchParamsObject(renderedSearch)
     )
     return stringifiedQuery !== '{}'
       ? PAGE_SEGMENT_KEY + '?' + stringifiedQuery
