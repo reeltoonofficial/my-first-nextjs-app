@@ -328,9 +328,9 @@ async fn to_single_pattern_mapping(
                     .to_unstyled_string(),
             ));
         }
-        ModuleResolveResultItem::OutputAsset(_)
-        | ModuleResolveResultItem::Empty
-        | ModuleResolveResultItem::Custom(_) => {
+        // `false` alias — no backing asset, produces the same empty-stub code as Ignored.
+        ModuleResolveResultItem::Empty => return Ok(SinglePatternMapping::Ignored),
+        ModuleResolveResultItem::OutputAsset(_) | ModuleResolveResultItem::Custom(_) => {
             // TODO implement mapping
             CodeGenerationIssue {
                 severity: IssueSeverity::Bug,
