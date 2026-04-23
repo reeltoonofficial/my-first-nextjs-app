@@ -170,6 +170,222 @@ if (isNextDeploy) {
         }
       })
 
+      it('falls through from a concrete route-tree probe to the hydrated fallback tree', async () => {
+        let act!: ReturnType<typeof createRouterAct>
+        const browser = await webdriver(port, '/hydrated/first/', {
+          beforePageLoad(page: Playwright.Page) {
+            act = createRouterAct(page)
+          },
+        })
+
+        try {
+          await retry(async () => {
+            expect(await browser.elementByCss('h1').text()).toBe('first')
+          })
+
+          await act(async () => {}, 'no-requests')
+          clearRequests()
+
+          await act(async () => {
+            await browser
+              .elementByCss('input[data-link-accordion="/hydrated/second"]')
+              .click()
+          })
+
+          const prefetchRequests = getRequests()
+
+          expect(prefetchRequests.length).toBeGreaterThan(0)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/second/?_rsc=')
+            )
+          ).toBe(false)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/second/index.txt')
+            )
+          ).toBe(false)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/second/index.txt')
+            )
+          ).toBe(false)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/second/__fallback/index.txt')
+            )
+          ).toBe(true)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/second/__fallback.meta.json')
+            )
+          ).toBe(true)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/__fallback/__next.')
+            )
+          ).toBe(true)
+        } finally {
+          await browser.close()
+        }
+      })
+
+      it('keeps shared hydrated fallback endpoints after revisiting a cached fallback route', async () => {
+        let act!: ReturnType<typeof createRouterAct>
+        const browser = await webdriver(port, '/hydrated/first/', {
+          beforePageLoad(page: Playwright.Page) {
+            act = createRouterAct(page)
+          },
+        })
+
+        try {
+          await retry(async () => {
+            expect(await browser.elementByCss('h1').text()).toBe('first')
+          })
+
+          await browser.elementByCss('a[href="/"]').click()
+          await retry(async () => {
+            expect(await browser.elementByCss('h1').text()).toBe('Home')
+          })
+
+          clearRequests()
+
+          await browser.elementByCss('a[href^="/hydrated/first"]').click()
+          await retry(async () => {
+            expect(await browser.elementByCss('h1').text()).toBe('first')
+          })
+
+          await act(async () => {}, 'no-requests')
+          clearRequests()
+
+          await browser
+            .elementByCss('input[data-link-accordion="/hydrated/second"]')
+            .click()
+
+          await retry(async () => {
+            const prefetchRequests = getRequests()
+
+            expect(
+              prefetchRequests.some((requestPath) =>
+                requestPath.startsWith('/hydrated/second/?_rsc=')
+              )
+            ).toBe(false)
+            expect(
+              prefetchRequests.some((requestPath) =>
+                requestPath.startsWith('/hydrated/second/__next.')
+              )
+            ).toBe(false)
+            expect(
+              prefetchRequests.length === 0 ||
+                prefetchRequests.some((requestPath) =>
+                  requestPath.startsWith('/hydrated/__fallback/__next.')
+                )
+            ).toBe(true)
+          })
+        } finally {
+          await browser.close()
+        }
+      })
+
+      it('reuses the same hydrated fallback tree endpoint across sibling prefetches', async () => {
+        let act!: ReturnType<typeof createRouterAct>
+        const browser = await webdriver(port, '/hydrated/first/', {
+          beforePageLoad(page: Playwright.Page) {
+            act = createRouterAct(page)
+          },
+        })
+
+        try {
+          await retry(async () => {
+            expect(await browser.elementByCss('h1').text()).toBe('first')
+          })
+
+          clearRequests()
+
+          await act(async () => {
+            await browser
+              .elementByCss('input[data-link-accordion="/hydrated/second"]')
+              .click()
+            await browser
+              .elementByCss('input[data-link-accordion="/hydrated/third"]')
+              .click()
+          })
+
+          const prefetchRequests = getRequests()
+          const fallbackTreeRequests = prefetchRequests.filter((requestPath) =>
+            requestPath.startsWith('/hydrated/__fallback/__next.')
+          )
+
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/second/?_rsc=')
+            )
+          ).toBe(false)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/third/?_rsc=')
+            )
+          ).toBe(false)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/second/index.txt')
+            )
+          ).toBe(false)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/third/index.txt')
+            )
+          ).toBe(false)
+          expect(fallbackTreeRequests.length).toBeGreaterThanOrEqual(1)
+          expect(
+            fallbackTreeRequests.every((requestPath) =>
+              requestPath.startsWith('/hydrated/__fallback/__next.')
+            )
+          ).toBe(true)
+        } finally {
+          await browser.close()
+        }
+      })
+
+      it('keeps shared hydrated segment requests on the fallback artifact during sibling prefetches', async () => {
+        let act!: ReturnType<typeof createRouterAct>
+        const browser = await webdriver(port, '/hydrated/first/', {
+          beforePageLoad(page: Playwright.Page) {
+            act = createRouterAct(page)
+          },
+        })
+
+        try {
+          await retry(async () => {
+            expect(await browser.elementByCss('h1').text()).toBe('first')
+          })
+
+          await act(async () => {}, 'no-requests')
+          clearRequests()
+
+          await act(async () => {
+            await browser
+              .elementByCss('input[data-link-accordion="/hydrated/second"]')
+              .click()
+          })
+
+          const prefetchRequests = getRequests()
+          const sharedFallbackSegmentRequests = prefetchRequests.filter(
+            (requestPath) =>
+              requestPath.startsWith('/hydrated/__fallback/__next.')
+          )
+
+          expect(sharedFallbackSegmentRequests.length).toBeGreaterThan(0)
+          expect(
+            prefetchRequests.some((requestPath) =>
+              requestPath.startsWith('/hydrated/second/__next.')
+            )
+          ).toBe(false)
+        } finally {
+          await browser.close()
+        }
+      })
+
       it('loads nested fallback routes without concrete retries or extra probes', async () => {
         clearRequests()
         const browser = await webdriver(port, '/org/umbrella/chat/thread-789/')
@@ -193,14 +409,14 @@ if (isNextDeploy) {
           ).toBe(false)
           expect(
             requests.some((requestPath) =>
-              requestPath.startsWith('/org/__fallback.meta.json')
-            )
-          ).toBe(false)
-          expect(
-            requests.some((requestPath) =>
               requestPath.startsWith('/org/__fallback.txt')
             )
           ).toBe(false)
+          expect(
+            requests.filter((requestPath) =>
+              requestPath.startsWith('/org/__fallback.meta.json')
+            )
+          ).toHaveLength(1)
           expect(
             requests.filter((requestPath) =>
               requestPath.startsWith('/org/__fallback/index.txt')
