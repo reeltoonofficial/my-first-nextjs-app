@@ -2436,6 +2436,13 @@ export default async function getBaseWebpackConfig(
     if (jsConfigPath) {
       buildDependencies.push(jsConfigPath)
     }
+    // In Yarn PnP mode, track .pnp.cjs as a build dependency so that changes
+    // from yarn install invalidate the persistent cache.
+    if (process.versions.pnp === '3') {
+      try {
+        buildDependencies.push(require.resolve('pnpapi'))
+      } catch {}
+    }
 
     // @ts-ignore
     webpack5Config.experiments.cache = {
