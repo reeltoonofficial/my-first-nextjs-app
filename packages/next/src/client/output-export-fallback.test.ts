@@ -3,12 +3,9 @@ import {
   clearOutputExportFallbackManifestCache,
   fetchOutputExportDataResponse,
   fetchOutputExportFallbackResponse,
-  fetchOutputExportNotFoundDataResponse,
-  fetchOutputExportNotFoundResponse,
   getCachedOutputExportFallbackDataUrl,
   getCachedOutputExportFallbackRequestUrl,
   getOutputExportFallbackCandidates,
-  getOutputExportNotFoundCandidates,
   stripOutputExportDataSuffix,
 } from './output-export-fallback'
 
@@ -47,15 +44,6 @@ describe('output export fallback helpers', () => {
     expect(getOutputExportFallbackCandidates('/optional/')).toEqual([
       '/optional/__fallback',
       '/__fallback',
-    ])
-  })
-
-  it('discovers not-found candidates from deepest static prefix to root', () => {
-    expect(getOutputExportNotFoundCandidates('/docs/missing/route')).toEqual([
-      '/docs/missing/route/_not-found',
-      '/docs/missing/_not-found',
-      '/docs/_not-found',
-      '/_not-found',
     ])
   })
 
@@ -115,7 +103,37 @@ describe('output export fallback helpers', () => {
     ])
   })
 
-  it('falls through deeper prefixes before using a shallower direct fallback artifact', async () => {
+  it('tries the direct fallback artifact before manifest lookups', async () => {
+    process.env.__NEXT_TRAILING_SLASH = 'false'
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+
+      if (url.endsWith('/org/acme/chat/123/__fallback.txt')) {
+        return new Response('payload', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        })
+      }
+
+      return new Response('not found', {
+        status: 404,
+        headers: { 'content-type': 'text/html' },
+      })
+    })
+
+    global.fetch = fetchMock as typeof fetch
+
+    const renderedUrl = new URL('https://example.com/org/acme/chat/123')
+    const result = await fetchOutputExportFallbackResponse(renderedUrl)
+
+    expect(result).not.toBeNull()
+    expect(result?.renderedUrl.href).toBe(renderedUrl.href)
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://example.com/org/acme/chat/123/__fallback.txt',
+    ])
+  })
+
+  it('falls through deeper prefixes before using a shallower fallback artifact', async () => {
     process.env.__NEXT_TRAILING_SLASH = 'false'
     const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -135,7 +153,7 @@ describe('output export fallback helpers', () => {
       }
 
       if (url.endsWith('/docs/guides/__fallback.txt')) {
-        return new Response('specific payload', {
+        return new Response('payload', {
           status: 200,
           headers: { 'content-type': 'text/plain' },
         })
@@ -168,7 +186,7 @@ describe('output export fallback helpers', () => {
     const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
 
-      if (url.endsWith('/optional/__fallback/index.txt')) {
+      if (url.endsWith('/org/umbrella/chat/thread-789/__fallback/index.txt')) {
         return new Response('flight', {
           status: 200,
           headers: { 'content-type': 'text/x-component' },
@@ -183,13 +201,15 @@ describe('output export fallback helpers', () => {
 
     global.fetch = fetchMock as typeof fetch
 
-    const renderedUrl = new URL('https://example.com/optional/')
+    const renderedUrl = new URL(
+      'https://example.com/org/umbrella/chat/thread-789/'
+    )
     const result = await fetchOutputExportFallbackResponse(renderedUrl)
 
     expect(result).not.toBeNull()
     expect(result?.renderedUrl.href).toBe(renderedUrl.href)
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
-      'https://example.com/optional/__fallback/index.txt',
+      'https://example.com/org/umbrella/chat/thread-789/__fallback/index.txt',
     ])
   })
 
@@ -247,17 +267,15 @@ describe('output export fallback helpers', () => {
 
     expect(result).not.toBeNull()
     expect(result?.fallbackUrl.pathname).toBe('/docs/__fallback/__route_0')
-    const requestedUrls = fetchMock.mock.calls.map(([url]) => String(url))
-    expect(requestedUrls).toContain('https://example.com/docs/__fallback.txt')
-    expect(requestedUrls).toContain(
-      'https://example.com/docs/__fallback.meta.json'
-    )
-    expect(requestedUrls).toContain(
-      'https://example.com/docs/__fallback/__route_0.txt'
-    )
-    expect(requestedUrls).not.toContain(
-      'https://example.com/docs/__fallback/__route_1.txt'
-    )
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://example.com/docs/api/reference/__fallback.txt',
+      'https://example.com/docs/api/reference/__fallback.meta.json',
+      'https://example.com/docs/api/__fallback.txt',
+      'https://example.com/docs/api/__fallback.meta.json',
+      'https://example.com/docs/__fallback.txt',
+      'https://example.com/docs/__fallback.meta.json',
+      'https://example.com/docs/__fallback/__route_0.txt',
+    ])
   })
 
   it('matches and fetches conflicting fallback branches under basePath', async () => {
@@ -442,83 +460,16 @@ describe('output export fallback helpers', () => {
       new URL('https://example.com/docs/api/guide')
     )
 
-    const requestedUrls = fetchMock.mock.calls.map(([url]) => String(url))
-    expect(
-      requestedUrls.filter(
-        (url) => url === 'https://example.com/docs/__fallback.meta.json'
-      )
-    ).toHaveLength(1)
-    expect(
-      requestedUrls.filter(
-        (url) => url === 'https://example.com/docs/__fallback/__route_0.txt'
-      )
-    ).toHaveLength(1)
-  })
-
-  it('tries subpath-prefixed not-found payloads before falling back to root', async () => {
-    process.env.__NEXT_TRAILING_SLASH = 'false'
-    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-
-      if (url.endsWith('/docs/_not-found.txt')) {
-        return new Response('not found payload', {
-          status: 200,
-          headers: { 'content-type': 'text/plain' },
-        })
-      }
-
-      return new Response('<!doctype html><title>fallback</title>', {
-        status: 200,
-        headers: { 'content-type': 'text/html' },
-      })
-    })
-
-    global.fetch = fetchMock as typeof fetch
-
-    const response = await fetchOutputExportNotFoundDataResponse(
-      new URL('https://example.com/docs/missing/route')
-    )
-
-    expect(response).not.toBeNull()
-    expect(
-      getCachedOutputExportFallbackDataUrl(
-        new URL('https://example.com/docs/missing/route.txt')
-      )?.href
-    ).toBe('https://example.com/docs/_not-found.txt')
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
-      'https://example.com/docs/missing/route/_not-found.txt',
-      'https://example.com/docs/missing/route/_not-found/index.txt',
-      'https://example.com/docs/missing/_not-found.txt',
-      'https://example.com/docs/missing/_not-found/index.txt',
-      'https://example.com/docs/_not-found.txt',
-    ])
-  })
-
-  it('uses the configured app-root not-found artifact as the raw fallback', async () => {
-    process.env.__NEXT_ROUTER_BASEPATH = '/docs'
-    process.env.__NEXT_TRAILING_SLASH = 'true'
-
-    const fetchMock = jest.fn(async (_input: RequestInfo | URL) => {
-      return new Response('payload', {
-        status: 200,
-        headers: { 'content-type': 'application/octet-stream' },
-      })
-    })
-
-    global.fetch = fetchMock as typeof fetch
-
-    const response = await fetchOutputExportNotFoundResponse(
-      new URL('https://example.com/docs/missing/route/')
-    )
-
-    expect(response.ok).toBe(true)
-    expect(
-      getCachedOutputExportFallbackDataUrl(
-        new URL('https://example.com/docs/missing/route/index.txt')
-      )?.href
-    ).toBe('https://example.com/docs/_not-found/index.txt')
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
-      'https://example.com/docs/_not-found/index.txt',
+      'https://example.com/docs/api/reference/__fallback.txt',
+      'https://example.com/docs/api/reference/__fallback.meta.json',
+      'https://example.com/docs/api/__fallback.txt',
+      'https://example.com/docs/api/__fallback.meta.json',
+      'https://example.com/docs/__fallback.txt',
+      'https://example.com/docs/__fallback.meta.json',
+      'https://example.com/docs/__fallback/__route_0.txt',
+      'https://example.com/docs/api/guide/__fallback.txt',
+      'https://example.com/docs/api/guide/__fallback.meta.json',
     ])
   })
 })

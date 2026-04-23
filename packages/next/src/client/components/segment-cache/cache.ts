@@ -110,10 +110,11 @@ import { discoverKnownRoute, matchKnownRoute } from './optimistic-routes'
 import { convertServerPatchToFullTree, type NavigationSeed } from './navigation'
 import { getNavigationBuildId } from '../../navigation-build-id'
 import { NEXT_NAV_DEPLOYMENT_ID_HEADER } from '../../../lib/constants'
-import {
-  fetchOutputExportFallbackResponse,
-  isOutputExportFlightContentType,
-} from '../../output-export-fallback'
+
+type OutputExportFallbackModule = typeof import('../../output-export-fallback')
+type OutputExportFallbackResult = Awaited<
+  ReturnType<OutputExportFallbackModule['fetchOutputExportFallbackResponse']>
+>
 
 /**
  * Ensures a minimum stale time of 30s to avoid issues where the server sends a too
@@ -696,8 +697,9 @@ export function deprecated_requestOptimisticRouteCacheEntry(
     supportsPerSegmentPrefetching:
       routeWithNoSearchParams.supportsPerSegmentPrefetching,
     hasInlinedSegments: routeWithNoSearchParams.hasInlinedSegments,
-    outputExportFallbackBasePath:
-      routeWithNoSearchParams.outputExportFallbackBasePath,
+    // Output export fallback always enables the new optimistic route matcher,
+    // so the deprecated search-param prediction path stays export-agnostic.
+    outputExportFallbackBasePath: null,
     hasDynamicRewrite: routeWithNoSearchParams.hasDynamicRewrite,
 
     // Override the rendered search with the optimistic value.
@@ -855,14 +857,19 @@ export function readOrCreateRevalidatingSegmentEntry(
 export function overwriteRevalidatingSegmentCacheEntry(
   now: number,
   fetchStrategy: FetchStrategy,
-  tree: RouteTree
+  tree: RouteTree,
+  outputExportFallbackBasePath: string | null = null
 ) {
   // This function is called when we've already decided to replace an existing
   // revalidation entry. Create a new entry and write it into the cache,
   // overwriting the previous value. The stale time is set to a default value;
   // the actual stale time will be set when the entry is fulfilled with data
   // from the server response.
-  const varyPathForRequest = getSegmentVaryPathForRequest(fetchStrategy, tree)
+  const varyPathForRequest = getSegmentVaryPathForRequest(
+    fetchStrategy,
+    tree,
+    outputExportFallbackBasePath
+  )
   const pendingEntry = createDetachedSegmentCacheEntry(now)
   const isRevalidation = true
   setInCacheMap(
@@ -1940,14 +1947,22 @@ async function fetchOutputExportFallbackNavigationData(
   headers: RequestHeaders,
   now: number
 ): Promise<OutputExportFallbackNavigationData | null> {
-  const fallbackResult = await fetchOutputExportFallbackResponse(renderedUrl, {
-    credentials: 'same-origin',
-    headers,
-  })
+  let fallbackResult: OutputExportFallbackResult
+  if (isOutputExportMode) {
+    const { fetchOutputExportFallbackResponse } =
+      require('../../output-export-fallback') as typeof import('../../output-export-fallback')
+    fallbackResult = await fetchOutputExportFallbackResponse(renderedUrl, {
+      credentials: 'same-origin',
+      headers,
+    })
+  } else {
+    return null
+  }
 
   if (fallbackResult === null) {
     return null
   }
+  const outputExportFallbackBasePath = fallbackResult.fallbackUrl.pathname
 
   const { response } = await processFetch(fallbackResult.response)
   if (!response.body) {
@@ -1995,7 +2010,7 @@ async function fetchOutputExportFallbackNavigationData(
     couldBeIntercepted: serverData.i,
     flightDatas,
     headVaryParams,
-    outputExportFallbackBasePath: fallbackResult.fallbackUrl.pathname,
+    outputExportFallbackBasePath,
     responseSize,
     staleAt: await getStaleAt(now, serverData.s),
     supportsPerSegmentPrefetching: serverData.S,
@@ -2039,9 +2054,9 @@ async function fetchRouteOnCacheMissFromOutputExportFallback(
     DynamicRequestTreeForEntireRoute,
     flightDatas,
     renderedSearch,
-    UnknownDynamicStaleTime
+    UnknownDynamicStaleTime,
+    outputExportFallbackBasePath
   )
-  navigationSeed.outputExportFallbackBasePath = outputExportFallbackBasePath
   if (navigationSeed.metadataVaryPath === null) {
     rejectRouteCacheEntry(entry, now + 10 * 1000)
     return null
@@ -2072,10 +2087,10 @@ async function fetchRouteOnCacheMissFromOutputExportFallback(
     couldBeIntercepted,
     createHrefFromUrl(renderedUrl),
     supportsPerSegmentPrefetching,
-    false
+    false,
+    { outputExportFallbackBasePath }
   )
   fulfilledEntry.hasInlinedSegments = true
-  fulfilledEntry.outputExportFallbackBasePath = outputExportFallbackBasePath
 
   if (!couldBeIntercepted) {
     const fulfilledVaryPath = getFulfilledRouteVaryPath(
@@ -2143,9 +2158,9 @@ async function fetchSegmentsFromOutputExportFallback(
     DynamicRequestTreeForEntireRoute,
     flightDatas,
     renderedSearch,
-    UnknownDynamicStaleTime
+    UnknownDynamicStaleTime,
+    outputExportFallbackBasePath
   )
-  navigationSeed.outputExportFallbackBasePath = outputExportFallbackBasePath
   if (navigationSeed.metadataVaryPath === null) {
     rejectRemainingSegmentsInBundle(segments, now + 10 * 1000)
     return null
@@ -2959,7 +2974,8 @@ function fulfillEntrySpawnedByRuntimePrefetch(
     const possiblyNewEntry = readOrCreateSegmentCacheEntry(
       now,
       fetchStrategy,
-      tree
+      tree,
+      outputExportFallbackBasePath
     )
     if (possiblyNewEntry.status === EntryStatus.Empty) {
       // Confirmed this is a new entry. We can fulfill it.
@@ -3006,7 +3022,11 @@ function fulfillEntrySpawnedByRuntimePrefetch(
               segmentVaryParams,
               outputExportFallbackBasePath !== null
             )
-          : getSegmentVaryPathForRequest(fetchStrategy, tree)
+          : getSegmentVaryPathForRequest(
+              fetchStrategy,
+              tree,
+              outputExportFallbackBasePath
+            )
       upsertSegmentEntry(now, varyPath, newEntry)
     }
   }
@@ -3035,6 +3055,8 @@ async function fetchPrefetchResponse<T>(
   // Check the content type
   const contentType = response.headers.get('content-type') || ''
   if (isOutputExportMode) {
+    const { isOutputExportFlightContentType } =
+      require('../../output-export-fallback') as typeof import('../../output-export-fallback')
     if (!isOutputExportFlightContentType(contentType)) {
       return null
     }
@@ -3343,7 +3365,8 @@ export async function processRuntimePrefetchStream(
   now: number,
   runtimePrefetchStream: ReadableStream<Uint8Array>,
   baseTree: FlightRouterState,
-  renderedSearch: string
+  renderedSearch: string,
+  outputExportFallbackBasePath: string | null = null
 ): Promise<{
   flightDatas: NormalizedFlightData[]
   navigationSeed: NavigationSeed
@@ -3378,7 +3401,8 @@ export async function processRuntimePrefetchStream(
     baseTree,
     flightDatas,
     renderedSearch,
-    UnknownDynamicStaleTime
+    UnknownDynamicStaleTime,
+    outputExportFallbackBasePath
   )
 
   return {
