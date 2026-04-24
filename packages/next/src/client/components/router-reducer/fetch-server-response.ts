@@ -31,6 +31,7 @@ import {
 import { callServer } from '../../app-call-server'
 import { findSourceMapURL } from '../../app-find-source-map-url'
 import {
+  fillInFallbackFlightData,
   normalizeFlightData,
   prepareFlightRouterStateForRequest,
   type NormalizedFlightData,
@@ -185,8 +186,10 @@ export async function fetchServerResponse(
     // TODO: Remove this check once the old PPR flag is removed
     const isLegacyPPR =
       process.env.__NEXT_PPR && !process.env.__NEXT_CACHE_COMPONENTS
-    const shouldImmediatelyDecode = !isLegacyPPR
-    const res = await createFetch<NavigationFlightResponse>(
+    const shouldImmediatelyDecode =
+      !isLegacyPPR && process.env.__NEXT_CONFIG_OUTPUT !== 'export'
+    let usedOutputExportFallback = false
+    let res = await createFetch<NavigationFlightResponse>(
       url,
       headers,
       'auto',
@@ -201,20 +204,62 @@ export async function fetchServerResponse(
       notifyOnline()
     }
 
-    const responseUrl = urlToUrlWithoutFlightMarker(new URL(res.url))
-    const canonicalUrl = res.redirected ? responseUrl : originalUrl
+    let responseUrl = urlToUrlWithoutFlightMarker(new URL(res.url))
+    let canonicalUrl = res.redirected ? responseUrl : originalUrl
 
-    const contentType = res.headers.get('content-type') || ''
-    const interception = !!res.headers.get('vary')?.includes(NEXT_URL)
-    const postponed = !!res.headers.get(NEXT_DID_POSTPONE_HEADER)
+    let contentType = res.headers.get('content-type') || ''
+    let interception = !!res.headers.get('vary')?.includes(NEXT_URL)
+    let postponed = !!res.headers.get(NEXT_DID_POSTPONE_HEADER)
     let isFlightResponse = contentType.startsWith(RSC_CONTENT_TYPE_HEADER)
 
-    if (process.env.NODE_ENV === 'production') {
-      if (process.env.__NEXT_CONFIG_OUTPUT === 'export') {
-        if (!isFlightResponse) {
-          isFlightResponse = contentType.startsWith('text/plain')
+    if (
+      process.env.NODE_ENV === 'production' &&
+      process.env.__NEXT_CONFIG_OUTPUT === 'export'
+    ) {
+      if (!isFlightResponse) {
+        isFlightResponse = contentType.startsWith('text/plain')
+      }
+
+      if (!isFlightResponse || !res.ok || !res.body) {
+        const { fetchOutputExportFallbackResponse } =
+          require('../../output-export-fallback') as typeof import('../../output-export-fallback')
+
+        const fallbackResult = await fetchOutputExportFallbackResponse(
+          originalUrl,
+          {
+            credentials: 'same-origin',
+            headers,
+          }
+        )
+
+        if (fallbackResult !== null) {
+          usedOutputExportFallback = true
+          const fallbackFetch = await createFetch<NavigationFlightResponse>(
+            new URL(fallbackResult.response.url),
+            headers,
+            'auto',
+            false
+          )
+
+          res = {
+            ...fallbackFetch,
+            redirected: false,
+            url: originalUrl.href,
+          }
+          responseUrl = originalUrl
+          canonicalUrl = originalUrl
+          contentType = res.headers.get('content-type') || ''
+          interception = !!res.headers.get('vary')?.includes(NEXT_URL)
+          // Static export fallback payloads are partial-by-construction, but
+          // static hosts cannot attach the normal postpone header. Treat them as
+          // partial so Flight decoding accepts the closed stream and the router
+          // keeps the fallback shell suspended until dynamic holes resolve.
+          postponed = true
+          isFlightResponse = true
         }
       }
+    } else {
+      // Static export fallback discovery is erased from non-export bundles.
     }
 
     // If fetch returns something different than flight response handle it like a mpa navigation
@@ -269,7 +314,15 @@ export async function fetchServerResponse(
       return doMpaNavigation(res.url)
     }
 
-    const normalizedFlightData = normalizeFlightData(flightResponse.f)
+    const normalizedFlightData = normalizeFlightData(
+      usedOutputExportFallback
+        ? fillInFallbackFlightData(
+            flightResponse.f,
+            originalUrl.pathname,
+            originalUrl.search as NormalizedSearch
+          )
+        : flightResponse.f
+    )
     if (typeof normalizedFlightData === 'string') {
       return doMpaNavigation(normalizedFlightData)
     }

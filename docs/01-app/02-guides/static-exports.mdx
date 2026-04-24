@@ -146,6 +146,92 @@ export default function Page() {
 }
 ```
 
+### App Router Dynamic Routes
+
+When [Cache Components](/docs/app/getting-started/caching) are enabled, dynamic routes in the App Router can use `output: 'export'` without enumerating every param in [`generateStaticParams`](/docs/app/api-reference/functions/generate-static-params).
+
+```js filename="next.config.js"
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  output: 'export',
+  cacheComponents: true,
+}
+
+module.exports = nextConfig
+```
+
+#### How it works
+
+During `next build`, Next.js uses [vary params](/docs/app/api-reference/functions/generate-static-params) to determine which parts of each route depend on which dynamic params. It then renders a fallback shell per dynamic route:
+
+- **Param-independent layouts and components** (those that don't read the dynamic param) render fully as Server Components at build time.
+- **Param-dependent components** (those that `await params`) suspend at the nearest [Suspense boundary](/docs/app/guides/streaming#granular-streaming-with-suspense), showing your `loading.tsx` or `<Suspense fallback>` UI.
+
+Wrap param-dependent content in a Suspense boundary so the fallback shell can show meaningful loading UI:
+
+```tsx filename="app/blog/[slug]/page.tsx" switcher
+import { Suspense } from 'react'
+
+export default function Page({ params }: PageProps<'/blog/[slug]'>) {
+  return (
+    <main>
+      <Sidebar /> {/* Renders fully in the shell (doesn't read slug) */}
+      <Suspense fallback={<PostSkeleton />}>
+        <BlogPost params={params} /> {/* Shows skeleton until slug resolves */}
+      </Suspense>
+    </main>
+  )
+}
+```
+
+```jsx filename="app/blog/[slug]/page.js" switcher
+import { Suspense } from 'react'
+
+export default function Page({ params }) {
+  return (
+    <main>
+      <Sidebar /> {/* Renders fully in the shell (doesn't read slug) */}
+      <Suspense fallback={<PostSkeleton />}>
+        <BlogPost params={params} /> {/* Shows skeleton until slug resolves */}
+      </Suspense>
+    </main>
+  )
+}
+```
+
+#### Combining with `generateStaticParams`
+
+If you export `generateStaticParams`, the returned params are fully prerendered at build time. Any other param values fall back to the shared shell. This lets you prerender your most popular pages while still supporting the long tail:
+
+```tsx filename="app/blog/[slug]/page.tsx"
+// These slugs get full static HTML at build time
+export function generateStaticParams() {
+  return [{ slug: 'hello-world' }, { slug: 'getting-started' }]
+}
+```
+
+#### Static host configuration
+
+To serve unenumerated params on a static host, configure the host's 404 or error document to serve `_fallback.html` from the export output:
+
+| Host            | Configuration                                        |
+| --------------- | ---------------------------------------------------- |
+| Nginx           | `try_files $uri $uri/ /_fallback.html`               |
+| Apache          | `ErrorDocument 404 /_fallback.html`                  |
+| S3 + CloudFront | Custom error response: 404 → `/_fallback.html` (200) |
+| GitHub Pages    | Rename `_fallback.html` to `404.html`                |
+
+When a user visits an unenumerated route, the host serves `_fallback.html`. The Next.js client router then discovers the correct fallback shell and renders the page with param-dependent content loading on the client.
+
+For client-side navigations (clicking a `<Link>`), the fallback shell is prefetched during hover, so navigation is instant.
+
+> **Good to know**:
+>
+> - Param-dependent content for fallback routes renders on the client, so use client-side fetching patterns like `fetch`, SWR, or React Query in those parts of the tree.
+> - Direct requests for unenumerated params may initially return a 404 status from the static host before the fallback shell loads. SEO-sensitive pages should be listed in `generateStaticParams`.
+> - This mode does not provide ISR. Rebuilding is still required to promote a fallback path to a fully prerendered page.
+> - Route names starting with `__fallback` are reserved and cannot be used with this feature.
+
 </AppOnly>
 
 <PagesOnly>
@@ -278,7 +364,6 @@ Features that require a Node.js server, or dynamic logic that cannot be computed
 <AppOnly>
 
 - [Dynamic Routes](/docs/app/api-reference/file-conventions/dynamic-routes) with `dynamicParams: true`
-- [Dynamic Routes](/docs/app/api-reference/file-conventions/dynamic-routes) without `generateStaticParams()`
 - [Route Handlers](/docs/app/api-reference/file-conventions/route) that rely on Request
 - [Cookies](/docs/app/api-reference/functions/cookies)
 - [Rewrites](/docs/app/api-reference/config/next-config-js/rewrites)
