@@ -37,7 +37,10 @@ use crate::{
         style_groups::{StyleGroups, StyleGroupsConfig, compute_style_groups},
         traced_di_graph::TracedDiGraph,
     },
-    reference::{ModuleReference, primary_chunkable_referenced_modules},
+    reference::{
+        ModuleReference, primary_chunkable_referenced_modules,
+        referenced_modules_and_affecting_sources,
+    },
     resolve::BindingUsage,
 };
 
@@ -273,12 +276,13 @@ impl SingleModuleGraph {
         visited_modules: &FxIndexMap<ResolvedVc<Box<dyn Module>>, GraphNodeIndex>,
         include_traced: bool,
         include_binding_usage: bool,
+        entries_are_traced: bool,
     ) -> Result<Vc<Self>> {
         let emit_spans = tracing::enabled!(Level::INFO);
         let root_nodes = entries
             .iter()
             .flat_map(|e| e.entries())
-            .map(|e| SingleModuleGraphBuilderNode::new_module(emit_spans, e))
+            .map(|e| SingleModuleGraphBuilderNode::new_module(emit_spans, e, entries_are_traced))
             .try_join()
             .await?;
 
@@ -310,9 +314,11 @@ impl SingleModuleGraph {
             let _span = tracing::info_span!("build module graph").entered();
             for (parent, current) in children_nodes_iter.into_breadth_first_edges() {
                 let (module, graph_node, count) = match current {
-                    SingleModuleGraphBuilderNode::Module { module, ident: _ } => {
-                        (module, SingleModuleGraphNode::Module(module), 1)
-                    }
+                    SingleModuleGraphBuilderNode::Module {
+                        module,
+                        is_traced: _,
+                        ident: _,
+                    } => (module, SingleModuleGraphNode::Module(module), 1),
                     SingleModuleGraphBuilderNode::VisitedModule { module, idx } => (
                         module,
                         SingleModuleGraphNode::VisitedModule { idx, module },
@@ -406,7 +412,21 @@ impl SingleModuleGraph {
                     for (key, debug, parents) in duplicate_modules {
                         map.entry(key).or_default().push((debug, parents));
                     }
-                    bail!("Duplicate module idents in graph: {map:#?}",);
+                    let result = map
+                        .into_iter()
+                        .map(|(ident, modules)| {
+                            let modules = modules
+                                .into_iter()
+                                .map(|(debug, parents)| {
+                                    format!("Module: {debug}, Parents: {parents:?}")
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            format!("Ident: {ident}\n{modules}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    bail!("Duplicate module idents in graph: {result}");
                 }
             }
         }
@@ -784,7 +804,7 @@ impl ModuleGraph {
 
         let entry = graph_ref.get_entry(module)?;
         let referenced_modules = graph_ref
-            .iter_graphs_neighbors_rev(entry, Direction::Outgoing)
+            .iter_graphs_neighbors_rev(entry, Direction::Outgoing, false)
             .filter(|(edge_idx, _)| {
                 let ty = graph_ref.get_edge(*edge_idx).unwrap();
                 ty.chunking_type.is_inherit_async()
@@ -863,6 +883,15 @@ impl Deref for ModuleGraphLayer {
 #[turbo_tasks::value(transparent)]
 pub struct ModuleGraphLayers(Vec<OperationVc<ModuleGraphLayer>>);
 
+/// This struct provides traversal functionality for the module graph.
+///
+/// Some edges might be ignored during traversal: unused references listed in binding_usage are
+/// always skipped, and references with ChunkingType::Traced are skipped by default (can be
+/// overridden in some functions via the include_traced parameter).
+///
+/// The API across the functions is pretty consistent, apart from:
+/// - traverse_edges_fixed_point_with_priority additionally provides the GraphEdgeIndex
+/// - traverse_edges_dfs is the only function with include_traced
 #[derive(TraceRawVcs, ValueDebugFormat, NonLocalValue)]
 pub struct ModuleGraphSnapshot {
     pub graphs: Vec<ReadRef<SingleModuleGraph>>,
@@ -933,12 +962,16 @@ impl ModuleGraphSnapshot {
         }
     }
 
+    /// WARNING: using this is discouraged, as it doesn't filter out unused or traced references.
+    /// Use one of the .traverse_* functions instead.
     pub fn enumerate_nodes(
         &self,
     ) -> impl Iterator<Item = (NodeIndex, &'_ SingleModuleGraphNode)> + '_ {
         self.graphs.iter().flat_map(|g| g.enumerate_nodes())
     }
 
+    /// WARNING: using this is discouraged, as it doesn't filter out unused or traced references.
+    /// Use one of the .traverse_* functions instead.
     pub fn iter_nodes(&self) -> impl Iterator<Item = ResolvedVc<Box<dyn Module>>> + '_ {
         self.graphs.iter().flat_map(|g| g.iter_nodes())
     }
@@ -948,6 +981,7 @@ impl ModuleGraphSnapshot {
         &'a self,
         node: GraphNodeIndex,
         direction: Direction,
+        include_traced: bool,
     ) -> impl Iterator<Item = (GraphEdgeIndex, GraphNodeIndex)> + 'a {
         let graph = &*self.get_graph(node.graph_idx).graph;
 
@@ -968,6 +1002,10 @@ impl ModuleGraphSnapshot {
                     .is_some_and(|binding_usage| binding_usage.is_reference_unused_edge(&edge_idx))
                 {
                     // Don't just return None here, that would end the iterator
+                    continue;
+                }
+
+                if !include_traced && self.get_edge(edge_idx).unwrap().chunking_type.is_traced() {
                     continue;
                 }
 
@@ -1039,7 +1077,7 @@ impl ModuleGraphSnapshot {
                             .target_idx(Direction::Outgoing)
                             .unwrap_or(current);
                         stack.extend(
-                            self.iter_graphs_neighbors_rev(current, Direction::Outgoing)
+                            self.iter_graphs_neighbors_rev(current, Direction::Outgoing, false)
                                 .map(|(_, child)| (Pass::ExpandAndVisit, child)),
                         );
                     }
@@ -1081,7 +1119,8 @@ impl ModuleGraphSnapshot {
         while let Some(node) = queue.pop_front() {
             if visited.insert(node) {
                 let node_weight = self.get_node(node)?;
-                for (edge, succ) in self.iter_graphs_neighbors_rev(node, Direction::Outgoing) {
+                for (edge, succ) in self.iter_graphs_neighbors_rev(node, Direction::Outgoing, false)
+                {
                     let succ_weight = self.get_node(succ)?;
                     let action = visitor(
                         Some((node_weight.module(), self.get_edge(edge)?)),
@@ -1128,6 +1167,7 @@ impl ModuleGraphSnapshot {
                 Ok(GraphTraversalAction::Continue)
             },
             |_, _, _| Ok(()),
+            false,
         )
     }
 
@@ -1163,6 +1203,7 @@ impl ModuleGraphSnapshot {
             ResolvedVc<Box<dyn Module>>,
             &mut S,
         ) -> Result<()>,
+        include_traced: bool,
     ) -> Result<()> {
         self.traverse_edges_dfs_impl::<S>(
             entries,
@@ -1170,6 +1211,7 @@ impl ModuleGraphSnapshot {
             visit_preorder,
             visit_postorder,
             Direction::Outgoing,
+            include_traced,
         )
     }
 
@@ -1210,6 +1252,7 @@ impl ModuleGraphSnapshot {
             visit_preorder,
             visit_postorder,
             Direction::Incoming,
+            false,
         )
     }
 
@@ -1228,6 +1271,7 @@ impl ModuleGraphSnapshot {
             &mut S,
         ) -> Result<()>,
         direction: Direction,
+        include_traced: bool,
     ) -> Result<()> {
         if direction == Direction::Incoming {
             debug_assert!(
@@ -1276,9 +1320,12 @@ impl ModuleGraphSnapshot {
                         && self.should_visit_node(current_node, direction)
                     {
                         let current = current_node.target_idx(direction).unwrap_or(current);
-                        stack.extend(self.iter_graphs_neighbors_rev(current, direction).map(
-                            |(edge, child)| (Pass::ExpandAndVisit, Some((current, edge)), child),
-                        ));
+                        stack.extend(
+                            self.iter_graphs_neighbors_rev(current, direction, include_traced)
+                                .map(|(edge, child)| {
+                                    (Pass::ExpandAndVisit, Some((current, edge)), child)
+                                }),
+                        );
                     }
                 }
             }
@@ -1399,7 +1446,7 @@ impl ModuleGraphSnapshot {
 
             visit_count += 1;
 
-            for (edge, succ) in self.iter_graphs_neighbors_rev(node, Direction::Outgoing) {
+            for (edge, succ) in self.iter_graphs_neighbors_rev(node, Direction::Outgoing, false) {
                 let succ_weight = self.get_node(succ)?;
 
                 let action = visit(
@@ -1436,6 +1483,7 @@ impl SingleModuleGraph {
             &Default::default(),
             include_traced,
             include_binding_usage,
+            false,
         )
         .await
     }
@@ -1451,6 +1499,7 @@ impl SingleModuleGraph {
             &Default::default(),
             include_traced,
             include_binding_usage,
+            false,
         )
         .await
     }
@@ -1467,6 +1516,7 @@ impl SingleModuleGraph {
             &visited_modules.connect().await?.modules,
             include_traced,
             include_binding_usage,
+            false,
         )
         .await
     }
@@ -1484,6 +1534,23 @@ impl SingleModuleGraph {
             &visited_modules.connect().await?.modules,
             include_traced,
             include_binding_usage,
+            false,
+        )
+        .await
+    }
+
+    #[turbo_tasks::function(operation)]
+    pub async fn new_with_traced_entries(
+        entries: ResolvedVc<GraphEntries>,
+        include_traced: bool,
+        include_binding_usage: bool,
+    ) -> Result<Vc<Self>> {
+        SingleModuleGraph::new_inner(
+            entries.owned().await?,
+            &Default::default(),
+            include_traced,
+            include_binding_usage,
+            true,
         )
         .await
     }
@@ -1539,8 +1606,10 @@ enum SingleModuleGraphBuilderNode {
     /// A regular module
     Module {
         module: ResolvedVc<Box<dyn Module>>,
-        // module.ident().to_string(), eagerly computed for tracing
+        /// module.ident().to_string(), eagerly computed for tracing, otherwise None
         ident: Option<ReadRef<RcStr>>,
+        /// whether this module is a tracing context
+        is_traced: bool,
     },
     /// A reference to a module that is already listed in visited_modules
     VisitedModule {
@@ -1550,7 +1619,11 @@ enum SingleModuleGraphBuilderNode {
 }
 
 impl SingleModuleGraphBuilderNode {
-    async fn new_module(emit_spans: bool, module: ResolvedVc<Box<dyn Module>>) -> Result<Self> {
+    async fn new_module(
+        emit_spans: bool,
+        module: ResolvedVc<Box<dyn Module>>,
+        is_traced: bool,
+    ) -> Result<Self> {
         Ok(Self::Module {
             module,
             ident: if emit_spans {
@@ -1559,6 +1632,7 @@ impl SingleModuleGraphBuilderNode {
             } else {
                 None
             },
+            is_traced,
         })
     }
     fn new_visited_module(module: ResolvedVc<Box<dyn Module>>, idx: GraphNodeIndex) -> Self {
@@ -1584,14 +1658,8 @@ impl Visit<SingleModuleGraphBuilderNode, RefData> for SingleModuleGraphBuilder<'
     fn visit(
         &mut self,
         node: &SingleModuleGraphBuilderNode,
-        edge: Option<&RefData>,
+        _edge: Option<&RefData>,
     ) -> VisitControlFlow {
-        if let Some(edge) = edge
-            && matches!(edge.chunking_type, ChunkingType::Traced)
-        {
-            // The graph behind traced references is not part of the module graph traversal
-            return VisitControlFlow::Skip;
-        }
         match node {
             SingleModuleGraphBuilderNode::Module { .. } => VisitControlFlow::Continue,
             // Module was already visited previously
@@ -1599,14 +1667,12 @@ impl Visit<SingleModuleGraphBuilderNode, RefData> for SingleModuleGraphBuilder<'
         }
     }
 
-    fn edges(
-        &mut self,
-        // The `skip_duplicates_with_key()` above ensures only a single `edges()` call per module
-        // (and not per `(module, export)` pair), so the export must not be read here!
-        node: &SingleModuleGraphBuilderNode,
-    ) -> Self::EdgesFuture {
+    fn edges(&mut self, node: &SingleModuleGraphBuilderNode) -> Self::EdgesFuture {
         // Destructure beforehand to not have to clone the whole node when entering the async block
-        let &SingleModuleGraphBuilderNode::Module { module, .. } = node else {
+        let &SingleModuleGraphBuilderNode::Module {
+            module, is_traced, ..
+        } = node
+        else {
             // These are always skipped in `visit()`
             unreachable!()
         };
@@ -1615,11 +1681,12 @@ impl Visit<SingleModuleGraphBuilderNode, RefData> for SingleModuleGraphBuilder<'
         let include_traced = self.include_traced;
         let include_binding_usage = self.include_binding_usage;
         async move {
-            let refs_cell = primary_chunkable_referenced_modules(
-                *module,
-                include_traced,
-                include_binding_usage,
-            );
+            let refs_cell = if !is_traced {
+                primary_chunkable_referenced_modules(*module, include_traced, include_binding_usage)
+            } else {
+                // Currently we don't care about the binding usage of traced references
+                referenced_modules_and_affecting_sources(*module, false)
+            };
             let refs = match refs_cell.await {
                 Ok(refs) => refs,
                 Err(e) => {
@@ -1642,7 +1709,12 @@ impl Visit<SingleModuleGraphBuilderNode, RefData> for SingleModuleGraphBuilder<'
                     let to = if let Some(idx) = visited_modules.get(&target) {
                         SingleModuleGraphBuilderNode::new_visited_module(target, *idx)
                     } else {
-                        SingleModuleGraphBuilderNode::new_module(emit_spans, target).await?
+                        SingleModuleGraphBuilderNode::new_module(
+                            emit_spans,
+                            target,
+                            is_traced || ty == ChunkingType::Traced,
+                        )
+                        .await?
                     };
                     Ok((
                         to,
@@ -1766,6 +1838,7 @@ pub mod tests {
                         ));
                         Ok(())
                     },
+                    false,
                 )?;
                 assert_eq!(
                     vec![
@@ -1826,6 +1899,7 @@ pub mod tests {
                         ));
                         Ok(())
                     },
+                    false,
                 )?;
                 assert_eq!(
                     vec![
@@ -2099,6 +2173,7 @@ pub mod tests {
                         Ok(GraphTraversalAction::Continue)
                     },
                     |_, _, _| Ok(()),
+                    false,
                 )?;
                 let forward = visited_forward
                     .iter()

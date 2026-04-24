@@ -391,6 +391,10 @@ impl ChunkingType {
         matches!(self, ChunkingType::Parallel { .. })
     }
 
+    pub fn is_traced(&self) -> bool {
+        matches!(self, ChunkingType::Traced)
+    }
+
     pub fn is_merged(&self) -> bool {
         matches!(
             self,
@@ -431,7 +435,6 @@ pub struct ChunkGroupContent {
     pub chunkable_items: Vec<ChunkableModuleOrBatch>,
     pub batch_groups: Vec<ResolvedVc<ModuleBatchGroup>>,
     pub async_modules: FxIndexSet<ResolvedVc<Box<dyn ChunkableModule>>>,
-    pub traced_modules: FxIndexSet<ResolvedVc<Box<dyn Module>>>,
     pub availability_info: AvailabilityInfo,
 }
 
