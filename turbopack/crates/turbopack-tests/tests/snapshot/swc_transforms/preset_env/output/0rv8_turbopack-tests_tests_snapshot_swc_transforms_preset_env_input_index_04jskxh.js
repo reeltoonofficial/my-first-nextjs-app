@@ -1346,9 +1346,16 @@ browserContextPrototype.b = createWorker;
 /**
  * Returns the URL relative to the origin where a chunk can be fetched from.
  */ function getChunkRelativeUrl(chunkPath) {
-    return `${CHUNK_BASE_PATH}${chunkPath.split('/').map(function(p) {
+    // A chunkPath may already contain a query string (e.g. `?dpl=xxx`) when it
+    // has been produced by `__turbopack_export_url__` which appends ASSET_SUFFIX
+    // at module-export time. Splitting the query out avoids double-encoding the
+    // `?` character and appending ASSET_SUFFIX a second time.
+    var qi = chunkPath.indexOf('?');
+    var pathPart = qi !== -1 ? chunkPath.slice(0, qi) : chunkPath;
+    var querySuffix = qi !== -1 ? chunkPath.slice(qi) : ASSET_SUFFIX;
+    return `${CHUNK_BASE_PATH}${pathPart.split('/').map(function(p) {
         return encodeURIComponent(p);
-    }).join('/')}${ASSET_SUFFIX}`;
+    }).join('/')}${querySuffix}`;
 }
 function getPathFromScript(chunkScript) {
     if (typeof chunkScript === 'string') {

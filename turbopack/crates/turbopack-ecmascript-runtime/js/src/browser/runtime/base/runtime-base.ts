@@ -349,10 +349,17 @@ function instantiateRuntimeModule(
  * Returns the URL relative to the origin where a chunk can be fetched from.
  */
 function getChunkRelativeUrl(chunkPath: ChunkPath | ChunkListPath): ChunkUrl {
-  return `${CHUNK_BASE_PATH}${chunkPath
+  // A chunkPath may already contain a query string (e.g. `?dpl=xxx`) when it
+  // has been produced by `__turbopack_export_url__` which appends ASSET_SUFFIX
+  // at module-export time. Splitting the query out avoids double-encoding the
+  // `?` character and appending ASSET_SUFFIX a second time.
+  const qi = chunkPath.indexOf('?')
+  const pathPart = qi !== -1 ? chunkPath.slice(0, qi) : chunkPath
+  const querySuffix = qi !== -1 ? chunkPath.slice(qi) : ASSET_SUFFIX
+  return `${CHUNK_BASE_PATH}${pathPart
     .split('/')
     .map((p) => encodeURIComponent(p))
-    .join('/')}${ASSET_SUFFIX}` as ChunkUrl
+    .join('/')}${querySuffix}` as ChunkUrl
 }
 
 /**
