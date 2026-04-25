@@ -136,7 +136,7 @@ describe('instant-nav-panel', () => {
     await clearInstantModeCookie(browser)
   })
 
-  it('should show loading skeleton during SPA navigation after clicking Start', async () => {
+  it('should show loading skeletons during SPA navigation after clicking Start', async () => {
     const targetPage = '/target-page/my-post?search=foo'
     if (isNextDev && !isTurbopack) {
       // warmup target page compilation before clicking Start, to avoid extra flakiness.
@@ -156,14 +156,24 @@ describe('instant-nav-panel', () => {
       document.querySelector<HTMLAnchorElement>(`[href="${page}"]`)!.click()
     }, targetPage)
 
-    // The data fetching skeleton should be visible (dynamic content is locked).
+    // Every runtime-dependent segment should be suspended under the lock:
+    // data-fetching (dynamic content), `await params`, and `await searchParams`.
     // Use a longer timeout because dev mode needs to compile the target page.
     await retry(
       async () => {
-        const skeleton = await browser.hasElementByCss(
-          '[data-testid="dynamic-skeleton"]'
-        )
-        expect(skeleton).toBe(true)
+        expect(
+          await browser.hasElementByCss('[data-testid="dynamic-skeleton"]')
+        ).toBe(true)
+        expect(
+          await browser.hasElementByCss('[data-testid="param-skeleton"]')
+        ).toBe(true)
+        expect(
+          await browser.hasElementByCss('[data-testid="search-param-skeleton"]')
+        ).toBe(true)
+        // The resolved param value must not have leaked through the lock.
+        expect(
+          await browser.hasElementByCss('[data-testid="param-value"]')
+        ).toBe(false)
       },
       30000,
       500
